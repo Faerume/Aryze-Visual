@@ -2,8 +2,8 @@
 -- target: Roblox, Toilet Tower Defense
 -- NOTE: client-side only. All visuals local. Server inventory/gems
 --       validated server-side; dup attempts are recon, not guaranteed.
--- Features: Aryze Hub, Arceus executor fallbacks, unit grid, trade sim,
---           recon logging, safe_mode toggle.
+-- Features: Aryze Hub, draggable, resizable, permanent close,
+--           Arceus executor fallbacks, unit grid, trade sim, safe_mode.
 
 local CONFIG = {
     accent      = Color3.fromRGB(245, 166, 35),
@@ -19,6 +19,9 @@ local CONFIG = {
     safe_mode   = true,
     dup_repeats = 8,
     spam_delay  = 0.05,
+    resizable   = true,
+    min_w       = 320,
+    min_h       = 220,
 }
 
 local Players      = game:GetService("Players")
@@ -32,26 +35,6 @@ local LocalPlayer  = Players.LocalPlayer
 -- =========================================================
 local function env()
     return (type(getgenv) == "function" and getgenv()) or _G
-end
-
-local function safe_http(url)
-    if type(syn) == "table" and type(syn.request) == "function" then
-        local ok, res = pcall(syn.request, { Url = url, Method = "GET" })
-        if ok and res and res.Body then return res.Body end
-    end
-    if type(request) == "function" then
-        local ok, res = pcall(request, { Url = url, Method = "GET" })
-        if ok and res and res.Body then return res.Body end
-    end
-    if type(http_request) == "function" then
-        local ok, res = pcall(http_request, { Url = url, Method = "GET" })
-        if ok and res and res.Body then return res.Body end
-    end
-    if type(game) == "table" and game.HttpGet then
-        local ok, res = pcall(function() return game:HttpGet(url) end)
-        if ok and type(res) == "string" then return res end
-    end
-    return nil
 end
 
 local function resolve_gui_parent()
@@ -244,15 +227,24 @@ for i, name in ipairs(tabs) do
     tabBtns[name] = { btn = b, ic = ic, tl = tl }
 end
 
+-- close: destroy everything, no way back
 local closeBtn = button(header, "×", UDim2.new(0, 26, 0, 26), CONFIG.panel)
 closeBtn.Position = UDim2.new(1, -34, 0, 10); closeBtn.TextSize = 18
-closeBtn.MouseButton1Click:Connect(function() gui.Enabled = false end)
+closeBtn.MouseButton1Click:Connect(function()
+    gui:Destroy()
+    print("[Aryze] GUI closed (destroyed, no reopen)")
+end)
 
--- draggable
+-- draggable via header, ignoring buttons
 do
     local dragging, dragStart, startPos
+    local function isButton(el)
+        return el:IsA("TextButton") or el:IsA("ImageButton") or el:IsA("TextBox")
+    end
     header.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        if isButton(input) then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true; dragStart = input.Position; startPos = root.Position
             input.Changed:Connect(function()
                 if input.UserInputState == Enum.UserInputState.End then dragging = false end
@@ -265,6 +257,41 @@ do
             root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
                                       startPos.Y.Scale, startPos.Y.Offset + d.Y)
         end
+    end)
+end
+
+-- resizable via bottom-right grip
+if CONFIG.resizable then
+    local grip = Instance.new("TextButton")
+    grip.Size = UDim2.new(0, 16, 0, 16)
+    grip.Position = UDim2.new(1, -18, 1, -18)
+    grip.BackgroundColor3 = CONFIG.panel2
+    grip.Text = ""; grip.AutoButtonColor = false
+    grip.Parent = root
+    corner(grip, 4); stroke(grip, Color3.fromRGB(80,80,90), 1)
+
+    local resizing = false
+    local startSize, startInput
+    grip.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            resizing = true
+            startSize = root.Size
+            startInput = input.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    resizing = false
+                end
+            end)
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if not resizing then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+        local d = input.Position - startInput
+        local w = math.max(CONFIG.min_w, startSize.X.Offset + d.X)
+        local h = math.max(CONFIG.min_h, startSize.Y.Offset + d.Y)
+        root.Size = UDim2.new(startSize.X.Scale, w, startSize.Y.Scale, h)
     end)
 end
 
@@ -555,11 +582,6 @@ reBtn.MouseButton1Click:Connect(function()
 end)
 
 -- =========================================================
--- HOTKEY
+-- LOADED
 -- =========================================================
-UIS.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.KeyCode == Enum.KeyCode.F8 then gui.Enabled = not gui.Enabled end
-end)
-
-print("[Aryze] loaded. F8 toggle. safe_mode="..tostring(CONFIG.safe_mode))
+print("[Aryze] loaded. drag header · resize corner · × closes permanently. safe_mode="..tostring(CONFIG.safe_mode))
