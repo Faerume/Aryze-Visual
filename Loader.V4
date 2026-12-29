@@ -1,8 +1,8 @@
--- language: Lua (Luau), executor LocalScript
+-- language: Lua (Luau), executor LocalScript — Arceus-safe
 -- target: Roblox, Toilet Tower Defense
--- NOTE: client-side only. All visuals are local. Server inventory/gems
---       are validated server-side; dup attempts are recon, not guaranteed.
--- Features: Aryze Hub, dynamic unit list from inventory, icons, trade sim,
+-- NOTE: client-side only. All visuals local. Server inventory/gems
+--       validated server-side; dup attempts are recon, not guaranteed.
+-- Features: Aryze Hub, Arceus executor fallbacks, unit grid, trade sim,
 --           recon logging, safe_mode toggle.
 
 local CONFIG = {
@@ -27,8 +27,50 @@ local UIS          = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local LocalPlayer  = Players.LocalPlayer
 
-if getgenv().AryzeHub_Loaded then return end
-getgenv().AryzeHub_Loaded = true
+-- =========================================================
+-- EXECUTOR ABSTRACTION (Arceus / syn-like, with fallbacks)
+-- =========================================================
+local function env()
+    return (type(getgenv) == "function" and getgenv()) or _G
+end
+
+local function safe_http(url)
+    if type(syn) == "table" and type(syn.request) == "function" then
+        local ok, res = pcall(syn.request, { Url = url, Method = "GET" })
+        if ok and res and res.Body then return res.Body end
+    end
+    if type(request) == "function" then
+        local ok, res = pcall(request, { Url = url, Method = "GET" })
+        if ok and res and res.Body then return res.Body end
+    end
+    if type(http_request) == "function" then
+        local ok, res = pcall(http_request, { Url = url, Method = "GET" })
+        if ok and res and res.Body then return res.Body end
+    end
+    if type(game) == "table" and game.HttpGet then
+        local ok, res = pcall(function() return game:HttpGet(url) end)
+        if ok and type(res) == "string" then return res end
+    end
+    return nil
+end
+
+local function resolve_gui_parent()
+    if type(gethui) == "function" then
+        local ok, h = pcall(gethui)
+        if ok and h then return h end
+    end
+    local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok and cg then
+        local ok2 = pcall(function()
+            local f = Instance.new("Frame"); f.Parent = cg; f:Destroy(); return true
+        end)
+        if ok2 then return cg end
+    end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+if env().AryzeHub_Loaded then return end
+env().AryzeHub_Loaded = true
 
 -- =========================================================
 -- REMOTE DISCOVERY
@@ -56,7 +98,7 @@ print("[Aryze] remotes: trade="..#found.trade.." dup="..#found.dup..
       " gem="..#found.gem.." unit="..#found.unit.." spawn="..#found.spawn)
 
 -- =========================================================
--- INVENTORY READER (best-effort, game structure unknown)
+-- INVENTORY READER (best-effort)
 -- =========================================================
 local UNIT_POOL = {
     { name = "Chained Watchman Of Doom", rarity = "CELESTIAL", icon = "" },
@@ -69,7 +111,6 @@ local UNIT_POOL = {
     { name = "Titan Abomination",        rarity = "CELESTIAL", icon = "" },
 }
 
--- try to enrich icons from ImageLabel / Decal / Texture in the game tree
 local function findAssetIdByName(needle)
     needle = needle:lower()
     for _, d in ipairs(RS:GetDescendants()) do
@@ -85,34 +126,30 @@ end
 
 for _, u in ipairs(UNIT_POOL) do
     u.icon = findAssetIdByName(u.name:gsub("%s+", ""))
-    if u.icon == "" then u.icon = findAssetIdByName(u.name:split(" ")[1]) end
+    if u.icon == "" then u.icon = findAssetIdByName((u.name:split(" ")[1])) end
 end
 
--- read the player's inventory table if it exists
 local function readInventory()
     local out = {}
-    local function try(tbl, path)
+    local function try(tbl)
         if type(tbl) ~= "table" then return end
-        if tbl.Units or tbl.units or tbl.Inventory or tbl.inventory then
-            local inv = tbl.Units or tbl.units or tbl.Inventory or tbl.inventory
-            if type(inv) == "table" then
-                for k, v in pairs(inv) do
-                    local nm = (type(v) == "table" and (v.Name or v.name or v.UnitName)) or tostring(k)
-                    if nm and nm ~= "" then
-                        table.insert(out, { name = tostring(nm), rarity = "OWNED", icon = "" })
-                    end
+        local inv = tbl.Units or tbl.units or tbl.Inventory or tbl.inventory
+        if type(inv) == "table" then
+            for k, v in pairs(inv) do
+                local nm = (type(v) == "table" and (v.Name or v.name or v.UnitName)) or tostring(k)
+                if nm and nm ~= "" then
+                    table.insert(out, { name = tostring(nm), rarity = "OWNED", icon = "" })
                 end
             end
         end
     end
-    -- common locations
     local cands = {
         RS:FindFirstChild("Inventory"), RS:FindFirstChild("PlayerData"),
         RS:FindFirstChild("Units"), RS:FindFirstChild("GameData"),
         LocalPlayer:FindFirstChild("Inventory"), LocalPlayer:FindFirstChild("PlayerData"),
     }
     for _, c in ipairs(cands) do
-        if c and c:IsA("ValueBase") then try(c.Value, c:GetFullName()) end
+        if c and c:IsA("ValueBase") then try(c.Value) end
     end
     return out
 end
@@ -120,9 +157,9 @@ end
 local liveInv = readInventory()
 if #liveInv > 0 then
     UNIT_POOL = liveInv
-    print("[Aryze] inventory loaded from game: "..#UNIT_POOL.." units")
+    print("[Aryze] inventory loaded: "..#UNIT_POOL.." units")
 else
-    print("[Aryze] no live inventory detected — using sample pool (visual only)")
+    print("[Aryze] no live inventory — sample pool (visual only)")
 end
 
 -- =========================================================
@@ -167,7 +204,7 @@ end
 local gui = Instance.new("ScreenGui")
 gui.Name = "AryzeHub"; gui.ResetOnSpawn = false
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = (gethui and gethui()) or game:GetService("CoreGui") or LocalPlayer:WaitForChild("PlayerGui")
+gui.Parent = resolve_gui_parent()
 
 local root = Instance.new("Frame")
 root.Size = UDim2.new(0, 460, 0, 340)
@@ -398,7 +435,7 @@ end
 dupAll.MouseButton1Click:Connect(function() fireGem(tonumber(gemBox.Text) or 1000) end)
 
 -- =========================================================
--- TRADE TAB (sim, matches original layout)
+-- TRADE TAB (sim)
 -- =========================================================
 local tradePage = pages["Trade"]
 
