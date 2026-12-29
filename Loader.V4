@@ -1,8 +1,9 @@
 -- language: Lua (Luau), executor LocalScript — Arceus mobile-safe
 -- target: Roblox, Toilet Tower Defense
 -- NOTE: клиентский скрипт. Визуал локальный. Серверная валидация TTD остаётся.
--- Features: Aryze Hub v7 — real currency counter hook, touch-drag, shrink,
---           permanent close, clean unit/crate pool, spawn preview, trade sim.
+-- Features: Aryze Hub v12 — Units/Crates = Spawn only (no Dup),
+--           spawn animation + icon fly-to-inventory, ViewportFrame previews,
+--           one-tap minimize, InputBegan drag, ◢ resize, × close, currency hook.
 
 local CONFIG = {
     accent      = Color3.fromRGB(245, 166, 35),
@@ -17,14 +18,15 @@ local CONFIG = {
     safe_mode   = false,
     dup_repeats = 12,
     spam_delay  = 0.04,
-    min_w       = 340,
-    min_h       = 240,
-    shrink_step = 40,
+    min_w       = 320,
+    min_h       = 220,
+    spawn_anim  = true,
 }
 
 local Players      = game:GetService("Players")
 local RS           = game:GetService("ReplicatedStorage")
 local UIS          = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
 local LocalPlayer  = Players.LocalPlayer
 
 -- =========================================================
@@ -55,15 +57,14 @@ env().AryzeHub_Loaded = true
 -- =========================================================
 -- REMOTE DISCOVERY
 -- =========================================================
-local found = { trade = {}, dup = {}, gem = {}, unit = {}, spawn = {} }
+local found = { trade = {}, gem = {}, unit = {}, spawn = {} }
 
 local function scan(inst)
-    if not inst:IsA("Instance") then return end
-    local ln = inst.Name:lower()
+    if not inst or not inst.IsA then return end
+    local ln = (inst.Name or ""):lower()
     if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")
         or inst:IsA("UnreliableRemoteEvent") then
         if ln:find("trade") then table.insert(found.trade, inst)
-        elseif ln:find("dup") then table.insert(found.dup, inst)
         elseif ln:find("gem") or ln:find("coin") or ln:find("currency")
             or ln:find("ticket") or ln:find("cash") then
             table.insert(found.gem, inst)
@@ -75,10 +76,12 @@ local function scan(inst)
     end
     for _, c in ipairs(inst:GetChildren()) do scan(c) end
 end
-scan(RS); if workspace then scan(workspace) end; if LocalPlayer then scan(LocalPlayer) end
+pcall(function() scan(RS) end)
+pcall(function() if workspace then scan(workspace) end end)
+pcall(function() if LocalPlayer then scan(LocalPlayer) end end)
 
-print("[Aryze] remotes: trade="..#found.trade.." dup="..#found.dup..
-      " currency="..#found.gem.." unit="..#found.unit.." spawn="..#found.spawn)
+print("[Aryze] remotes: trade="..#found.trade.." currency="..#found.gem..
+      " unit="..#found.unit.." spawn="..#found.spawn)
 
 -- =========================================================
 -- WHITELIST + FILTER
@@ -104,7 +107,7 @@ local NOISE_PATTERNS = {
 }
 
 local function is_noise(name)
-    local n = name:lower()
+    local n = (name or ""):lower()
     for _, p in ipairs(NOISE_PATTERNS) do
         if n:find(p, 1, true) then return true end
     end
@@ -112,13 +115,13 @@ local function is_noise(name)
 end
 
 local function is_crate_name(name)
-    local n = name:lower()
+    local n = (name or ""):lower()
     return n:find("crate", 1, true) or n:find("box", 1, true)
         or n:find("case", 1, true) or n:find("pack", 1, true)
 end
 
 local function rarity_of(name)
-    local n = name:lower()
+    local n = (name or ""):lower()
     if n:find("mythic", 1, true) then return "MYTHIC" end
     if n:find("celestial", 1, true) or n:find("abomination", 1, true) or n:find("overlord", 1, true) then return "CELESTIAL" end
     if n:find("titan", 1, true) or n:find("upgraded", 1, true) then return "LEGENDARY" end
@@ -132,32 +135,67 @@ local UNIT_POOL  = {}
 local CRATE_POOL = {}
 local SEEN_U, SEEN_C = {}, {}
 
-local function add_unit(name, rarity, icon)
+local function add_unit(name, rarity, icon, model)
     if SEEN_U[name] then
         local u = UNIT_POOL[SEEN_U[name]]
         if icon and icon ~= "" then u.icon = icon end
+        if model then u.model = model end
         if rarity and rarity ~= "UNKNOWN" then u.rarity = rarity end
         return
     end
     local idx = #UNIT_POOL + 1
     SEEN_U[name] = idx
-    UNIT_POOL[idx] = { name = name, rarity = rarity or rarity_of(name), icon = icon or "" }
+    UNIT_POOL[idx] = { name = name, rarity = rarity or rarity_of(name), icon = icon or "", model = model }
 end
 
-local function add_crate(name, rarity, icon)
+local function add_crate(name, rarity, icon, model)
     if SEEN_C[name] then
         local c = CRATE_POOL[SEEN_C[name]]
         if icon and icon ~= "" then c.icon = icon end
+        if model then c.model = model end
         return
     end
     local idx = #CRATE_POOL + 1
     SEEN_C[name] = idx
-    CRATE_POOL[idx] = { name = name, rarity = rarity or "CRATE", icon = icon or "" }
+    CRATE_POOL[idx] = { name = name, rarity = rarity or "CRATE", icon = icon or "", model = model }
 end
 
 for _, n in ipairs(WHITELIST) do
     if is_crate_name(n) then add_crate(n, "CRATE", "")
     else add_unit(n, rarity_of(n), "") end
+end
+
+local function find_model_in(container, name, depth)
+    if depth > 5 or not container then return nil end
+    for _, ch in ipairs(container:GetChildren()) do
+        if ch:IsA("Model") and ch.Name == name and ch.PrimaryPart then
+            return ch
+        end
+        local sub = find_model_in(ch, name, depth + 1)
+        if sub then return sub end
+    end
+    return nil
+end
+
+local function find_icon_in(container, name, depth)
+    if depth > 5 or not container then return nil, nil end
+    for _, ch in ipairs(container:GetChildren()) do
+        if (ch:IsA("ImageLabel") or ch:IsA("Decal") or ch:IsA("Texture") or ch:IsA("ImageButton"))
+            and ch.Name and ch.Name:lower() == name:lower() then
+            local img = ch:IsA("Decal") and ch.Texture or ch.Image
+            if img and img ~= "" then return img, nil end
+        end
+        if ch:IsA("ViewportFrame") and ch.Name and ch.Name:lower() == name:lower() then
+            local wm = ch:FindFirstChildWhichIsA("WorldModel")
+            if wm then
+                local m = wm:FindFirstChildWhichIsA("Model")
+                if m then return nil, m end
+            end
+        end
+        local img, m = find_icon_in(ch, name, depth + 1)
+        if img or m then return img, m end
+    end
+    return nil, nil
 end
 
 local function scan_tree(root, depth)
@@ -172,9 +210,9 @@ local function scan_tree(root, depth)
                 or n:lower():find("tv", 1, true) or n:lower():find("plunger", 1, true)
                 or n:lower():find("titan", 1, true) or n:lower():find("g-man", 1, true)
                 or is_crate_name(n)
-            if looks_like_unit then
-                if is_crate_name(n) then add_crate(n, "CRATE", "")
-                else add_unit(n, rarity_of(n), "") end
+            if looks_like_unit and ch:IsA("Model") and ch.PrimaryPart then
+                if is_crate_name(n) then add_crate(n, "CRATE", "", ch)
+                else add_unit(n, rarity_of(n), "", ch) end
             end
         end
         if ch:IsA("ImageLabel") or ch:IsA("Decal") or ch:IsA("Texture") or ch:IsA("ImageButton") then
@@ -192,23 +230,43 @@ local function scan_tree(root, depth)
     end
 end
 
-scan_tree(RS, 0); if workspace then scan_tree(workspace, 0) end
+pcall(function() scan_tree(RS, 0) end)
+pcall(function() if workspace then scan_tree(workspace, 0) end end)
+
+for _, u in ipairs(UNIT_POOL) do
+    if not u.model then u.model = find_model_in(RS, u.name, 0) end
+    if not u.model and workspace then u.model = find_model_in(workspace, u.name, 0) end
+    if u.icon == "" then
+        local img, m = find_icon_in(RS, u.name, 0)
+        if img then u.icon = img end
+        if m and not u.model then u.model = m end
+    end
+end
+for _, c in ipairs(CRATE_POOL) do
+    if not c.model then c.model = find_model_in(RS, c.name, 0) end
+    if not c.model and workspace then c.model = find_model_in(workspace, c.name, 0) end
+    if c.icon == "" then
+        local img, m = find_icon_in(RS, c.name, 0)
+        if img then c.icon = img end
+        if m and not c.model then c.model = m end
+    end
+end
 
 local order = { CELESTIAL=1, MYTHIC=2, LEGENDARY=3, EPIC=4, RARE=5, UNCOMMON=6, COMMON=7, UNKNOWN=8 }
 table.sort(UNIT_POOL, function(a, b)
     return (order[a.rarity] or 8) < (order[b.rarity] or 8)
 end)
 
-print("[Aryze] pool: units="..#UNIT_POOL.." crates="..#CRATE_POOL)
+local icon_count = 0
+for _, u in ipairs(UNIT_POOL) do if u.icon ~= "" then icon_count = icon_count + 1 end end
+print(("[Aryze] pool: units=%d crates=%d icons=%d"):format(#UNIT_POOL, #CRATE_POOL, icon_count))
 
 -- =========================================================
--- CURRENCY OBJECT DISCOVERY (real game counter)
+-- CURRENCY OBJECT DISCOVERY
 -- =========================================================
 local CUR_OBJS = { labels = {}, values = {} }
-
 do
     local keywords = { "gem", "coin", "ticket", "cash", "currency", "money", "credit", "crystal" }
-
     local function match(name)
         local n = (name or ""):lower()
         for _, kw in ipairs(keywords) do
@@ -216,31 +274,22 @@ do
         end
         return false
     end
-
     local function scan_cur(inst, depth)
-        if depth > 6 or not inst then return end
+        if depth > 6 or not inst or not inst.IsA then return end
         local ok, cls = pcall(function() return inst.ClassName end)
         if not ok then return end
-
         if cls == "TextLabel" and match(inst.Name) then
             table.insert(CUR_OBJS.labels, inst)
         elseif (cls == "IntValue" or cls == "NumberValue") and match(inst.Name) then
             table.insert(CUR_OBJS.values, inst)
-        elseif cls == "TextLabel" then
-            local pn = inst.Parent and inst.Parent.Name or ""
-            if match(pn) and tonumber((inst.Text or ""):gsub("[^%d]", "")) then
-                table.insert(CUR_OBJS.labels, inst)
-            end
         end
         for _, c in ipairs(inst:GetChildren()) do scan_cur(c, depth + 1) end
     end
-
-    scan_cur(RS, 0)
-    if workspace then scan_cur(workspace, 0) end
+    pcall(function() scan_cur(RS, 0) end)
+    pcall(function() if workspace then scan_cur(workspace, 0) end end)
     pcall(function() scan_cur(LocalPlayer, 0) end)
     pcall(function() scan_cur(LocalPlayer:WaitForChild("PlayerGui", 2), 0) end)
 end
-
 print(("[Aryze] currency objects: labels=%d values=%d"):format(#CUR_OBJS.labels, #CUR_OBJS.values))
 
 -- =========================================================
@@ -282,6 +331,38 @@ local RARITY_COLOR = {
     UNKNOWN   = Color3.fromRGB(150,150,160),
 }
 
+-- ViewportFrame 3D preview
+local function make_viewport_icon(parent, model, size_px)
+    local vf = Instance.new("ViewportFrame")
+    vf.Size = UDim2.new(0, size_px, 0, size_px)
+    vf.Position = UDim2.new(0, 2, 0, 2)
+    vf.BackgroundColor3 = CONFIG.panel2
+    vf.BackgroundTransparency = 0
+    vf.BorderSizePixel = 0
+    vf.Ambient = Color3.fromRGB(180, 180, 200)
+    vf.LightColor = Color3.fromRGB(255, 240, 220)
+    vf.Parent = parent
+    corner(vf, 6)
+
+    local wm = Instance.new("WorldModel")
+    wm.Parent = vf
+
+    local clone = model:Clone()
+    clone.Parent = wm
+    local pp = clone.PrimaryPart or clone:FindFirstChildWhichIsA("BasePart")
+    if pp then
+        clone:PivotTo(CFrame.new(0, 0, 0))
+        local cam = Instance.new("Camera")
+        cam.Parent = vf
+        cam.FieldOfView = 40
+        local sz = pp.Size
+        local dist = math.max(sz.X, sz.Y, sz.Z) * 2.6
+        cam.CFrame = CFrame.new(Vector3.new(dist, dist * 0.6, dist), Vector3.new(0, 0, 0))
+        vf.CurrentCamera = cam
+    end
+    return vf
+end
+
 -- =========================================================
 -- ROOT
 -- =========================================================
@@ -299,8 +380,9 @@ root.Parent = gui
 corner(root, 14); stroke(root, Color3.fromRGB(55,55,65), 1)
 
 local header = Instance.new("Frame")
-header.Size = UDim2.new(1, 0, 0, 40)
+header.Size = UDim2.new(1, 0, 0, 44)
 header.BackgroundTransparency = 1
+header.Active = true
 header.Parent = root
 
 local logo = label(header, "Aryze Hub", UDim2.new(0, 120, 1, 0), CONFIG.accent, true)
@@ -310,85 +392,96 @@ local sub = label(header, "TTD · mobile", UDim2.new(0, 100, 1, 0), CONFIG.dim)
 sub.TextSize = 11; sub.Position = UDim2.new(0, 118, 0, 4)
 
 local closeBtn = button(header, "×", UDim2.new(0, 34, 0, 34), CONFIG.panel)
-closeBtn.Position = UDim2.new(1, -42, 0, 3); closeBtn.TextSize = 20
+closeBtn.Position = UDim2.new(1, -42, 0, 5); closeBtn.TextSize = 20
 closeBtn.MouseButton1Click:Connect(function()
     gui:Destroy()
     print("[Aryze] GUI closed (destroyed, no reopen)")
 end)
 
+local minimized = false
+local prev_size, prev_pos
 local shrinkBtn = button(header, "–", UDim2.new(0, 34, 0, 34), CONFIG.panel)
-shrinkBtn.Position = UDim2.new(1, -80, 0, 3); shrinkBtn.TextSize = 22
+shrinkBtn.Position = UDim2.new(1, -80, 0, 5); shrinkBtn.TextSize = 22
+
+local tabBar, content
+
 shrinkBtn.MouseButton1Click:Connect(function()
-    local w = math.max(CONFIG.min_w, root.Size.X.Offset - CONFIG.shrink_step)
-    local h = math.max(CONFIG.min_h, root.Size.Y.Offset - CONFIG.shrink_step)
-    root.Size = UDim2.new(0, w, 0, h)
+    minimized = not minimized
+    if minimized then
+        prev_size = root.Size
+        prev_pos  = root.Position
+        if tabBar  then tabBar.Visible  = false end
+        if content then content.Visible = false end
+        root.Size = UDim2.new(0, 200, 0, 44)
+        shrinkBtn.Text = "+"
+    else
+        if tabBar  then tabBar.Visible  = true end
+        if content then content.Visible = true end
+        if prev_size then root.Size = prev_size end
+        if prev_pos  then root.Position = prev_pos end
+        shrinkBtn.Text = "–"
+    end
 end)
 
--- =========================================================
--- TOUCH DRAG (3-way)
--- =========================================================
+-- drag
 do
     local dragging, dragStart, startPos
-
-    local function in_drag_zone(pos)
-        local ap = root.AbsolutePosition
-        local as = root.AbsoluteSize
-        local x0, x1 = ap.X, ap.X + as.X - 90
-        local y0, y1 = ap.Y, ap.Y + 44
-        return pos.X >= x0 and pos.X <= x1 and pos.Y >= y0 and pos.Y <= y1
-    end
-
-    local function start_drag(pos)
-        if in_drag_zone(pos) then
+    header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
             dragging = true
-            dragStart = pos
+            dragStart = input.Position
             startPos = root.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
         end
-    end
-
-    UIS.TouchStarted:Connect(function(input, gp)
-        if gp then return end
-        start_drag(input.Position)
     end)
-    UIS.TouchMoved:Connect(function(input, gp)
-        if gp then return end
-        if dragging then
+    UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
             local d = input.Position - dragStart
             root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
                                       startPos.Y.Scale, startPos.Y.Offset + d.Y)
         end
-    end)
-    UIS.TouchEnded:Connect(function()
-        dragging = false
-    end)
-
-    UIS.InputBegan:Connect(function(input, gp)
-        if gp then return end
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then
-            start_drag(input.Position)
-        end
-    end)
-    UIS.InputChanged:Connect(function(input, gp)
-        if gp then return end
-        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
-            local d = input.Position - dragStart
-            root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
-                                      startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
-    end)
-    UIS.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
     end)
 end
 
--- =========================================================
--- TABS
--- =========================================================
+-- resize
+do
+    local grip = button(root, "◢", UDim2.new(0, 36, 0, 36), CONFIG.panel2)
+    grip.Position = UDim2.new(1, -40, 1, -40)
+    grip.TextColor3 = CONFIG.dim; grip.TextSize = 16; grip.AutoButtonColor = false
+
+    local resizing, startSize, startInput
+    grip.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch
+            or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            resizing = true
+            startSize = root.Size
+            startInput = input.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then resizing = false end
+            end)
+        end
+    end)
+    UIS.InputChanged:Connect(function(input)
+        if resizing and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - startInput
+            root.Size = UDim2.new(
+                startSize.X.Scale, math.max(CONFIG.min_w, startSize.X.Offset + d.X),
+                startSize.Y.Scale, math.max(CONFIG.min_h, startSize.Y.Offset + d.Y))
+        end
+    end)
+end
+
+-- tabs
 local tabs = { "Units", "Crates", "Currency", "Trade", "Settings" }
 local tabBtns = {}
-local tabBar = Instance.new("Frame")
+tabBar = Instance.new("Frame")
 tabBar.Size = UDim2.new(1, -14, 0, 32)
-tabBar.Position = UDim2.new(0, 14, 0, 42)
+tabBar.Position = UDim2.new(0, 14, 0, 46)
 tabBar.BackgroundTransparency = 1; tabBar.Parent = root
 
 for i, name in ipairs(tabs) do
@@ -398,9 +491,9 @@ for i, name in ipairs(tabs) do
     tabBtns[name] = b
 end
 
-local content = Instance.new("Frame")
-content.Size = UDim2.new(1, -24, 1, -88)
-content.Position = UDim2.new(0, 12, 0, 78)
+content = Instance.new("Frame")
+content.Size = UDim2.new(1, -24, 1, -92)
+content.Position = UDim2.new(0, 12, 0, 82)
 content.BackgroundTransparency = 1; content.Parent = root
 
 local pages = {}
@@ -419,186 +512,15 @@ local function showTab(name)
     end
 end
 for n, b in pairs(tabBtns) do b.MouseButton1Click:Connect(function() showTab(n) end) end
-showTab("Units")
 
--- =========================================================
--- UNIFIED GRID BUILDER
--- =========================================================
-local function build_grid_page(page, get_pool, on_select)
-    local search = Instance.new("TextBox")
-    search.Size = UDim2.new(1, -180, 0, 30); search.Position = UDim2.new(0, 0, 0, 0)
-    search.BackgroundColor3 = CONFIG.panel; search.TextColor3 = CONFIG.text
-    search.PlaceholderText = "Search name/rarity..."; search.Text = ""
-    search.Font = Enum.Font.Gotham; search.TextSize = 12; search.Parent = page
-    corner(search, 8); stroke(search, Color3.fromRGB(60,60,70), 1)
-
-    local amtBox = Instance.new("TextBox")
-    amtBox.Size = UDim2.new(0, 44, 0, 30); amtBox.Position = UDim2.new(1, -172, 0, 0)
-    amtBox.BackgroundColor3 = CONFIG.panel; amtBox.TextColor3 = CONFIG.text
-    amtBox.Text = "1"; amtBox.Font = Enum.Font.Gotham; amtBox.TextSize = 12
-    amtBox.Parent = page; corner(amtBox, 8)
-
-    local dupBtn = button(page, "Dup", UDim2.new(0, 62, 0, 30))
-    dupBtn.Position = UDim2.new(1, -120, 0, 0)
-    dupBtn.BackgroundColor3 = CONFIG.accent; dupBtn.TextColor3 = Color3.fromRGB(20,20,20)
-
-    local spawnBtn = button(page, "Spawn", UDim2.new(0, 56, 0, 30))
-    spawnBtn.Position = UDim2.new(1, -56, 0, 0)
-    spawnBtn.BackgroundColor3 = CONFIG.panel2
-
-    local scroll = Instance.new("ScrollingFrame")
-    scroll.Size = UDim2.new(1, 0, 1, -40); scroll.Position = UDim2.new(0, 0, 0, 36)
-    scroll.BackgroundTransparency = 1; scroll.BorderSizePixel = 0
-    scroll.ScrollBarThickness = 6; scroll.ScrollBarImageColor3 = CONFIG.accent
-    scroll.Parent = page
-
-    local grid = Instance.new("UIGridLayout")
-    grid.CellSize = UDim2.new(0.5, -6, 0, 68)
-    grid.CellPadding = UDim2.new(0, 8, 0, 8)
-    grid.Parent = scroll
-
-    local selected
-    local function refresh()
-        for _, c in ipairs(scroll:GetChildren()) do
-            if c:IsA("TextButton") then c:Destroy() end
-        end
-        local q = search.Text:lower()
-        local pool = get_pool()
-        for _, u in ipairs(pool) do
-            if q == "" or u.name:lower():find(q, 1, true)
-                or (u.rarity or ""):lower():find(q, 1, true) then
-                local card = Instance.new("TextButton")
-                card.BackgroundColor3 = CONFIG.panel; card.Text = ""
-                card.AutoButtonColor = true; card.Parent = scroll
-                corner(card, 10); stroke(card, Color3.fromRGB(60,60,70), 1)
-
-                if u.icon and u.icon ~= "" then
-                    local slot = Instance.new("Frame")
-                    slot.Size = UDim2.new(0, 44, 0, 44); slot.Position = UDim2.new(0, 6, 0.5, -22)
-                    slot.BackgroundColor3 = CONFIG.panel2; slot.BorderSizePixel = 0
-                    slot.Parent = card; corner(slot, 6); stroke(slot, Color3.fromRGB(80,80,90), 1)
-                    local ic = Instance.new("ImageLabel")
-                    ic.Size = UDim2.new(1, -4, 1, -4); ic.Position = UDim2.new(0, 2, 0, 2)
-                    ic.BackgroundTransparency = 1; ic.Image = u.icon; ic.Parent = slot
-                end
-
-                local nmX = (u.icon and u.icon ~= "") and 58 or 8
-                local nm = label(card, u.name, UDim2.new(1, -nmX - 4, 0, 34), CONFIG.text, true)
-                nm.Position = UDim2.new(0, nmX, 0, 6); nm.TextSize = 11
-                nm.TextWrapped = true
-
-                local rcol = RARITY_COLOR[u.rarity or "COMMON"] or CONFIG.accent
-                local r = label(card, u.rarity or "", UDim2.new(1, -nmX - 4, 0, 14), rcol)
-                r.Position = UDim2.new(0, nmX, 1, -20); r.TextSize = 10
-
-                card.MouseButton1Click:Connect(function()
-                    selected = u
-                    on_select(u)
-                    for _, ch in ipairs(scroll:GetChildren()) do
-                        if ch:IsA("TextButton") then
-                            ch.BackgroundColor3 = CONFIG.panel
-                            local s = ch:FindFirstChildOfClass("UIStroke")
-                            if s then s.Color = Color3.fromRGB(60,60,70) end
-                        end
-                    end
-                    card.BackgroundColor3 = Color3.fromRGB(55, 46, 30)
-                    local s = card:FindFirstChildOfClass("UIStroke")
-                    if s then s.Color = CONFIG.accent end
-                end)
-            end
-        end
-    end
-
-    search:GetPropertyChangedSignal("Text"):Connect(refresh)
-    refresh()
-
-    dupBtn.MouseButton1Click:Connect(function()
-        if not selected then print("[Aryze] nothing selected"); return end
-        local n = tonumber(amtBox.Text) or 1
-        print(("[Aryze] DUP: %s x%d — %d remotes"):format(selected.name, n, #found.unit))
-        if not CONFIG.safe_mode then
-            for _, rem in ipairs(found.unit) do
-                for _ = 1, CONFIG.dup_repeats do
-                    pcall(function()
-                        if rem:IsA("RemoteFunction") then
-                            rem:InvokeServer("duplicate", selected.name, n)
-                        else
-                            rem:FireServer("duplicate", selected.name, n)
-                        end
-                    end)
-                    task.wait(CONFIG.spam_delay)
-                end
-            end
-        end
-    end)
-
-    spawnBtn.MouseButton1Click:Connect(function()
-        if not selected then print("[Aryze] nothing selected"); return end
-        local unit = selected
-        local basePos = Vector3.new(0, 5, 0)
-        local chr = LocalPlayer.Character
-        local hrp = chr and chr:FindFirstChild("HumanoidRootPart")
-        if hrp then basePos = (hrp.CFrame * CFrame.new(0, 0, -6)).p end
-
-        local function find_exact_model(container, name, depth)
-            if depth > 5 or not container then return nil end
-            for _, ch in ipairs(container:GetChildren()) do
-                if ch:IsA("Model") and ch.Name == name and ch.PrimaryPart then
-                    return ch
-                end
-                local sub = find_exact_model(ch, name, depth + 1)
-                if sub then return sub end
-            end
-            return nil
-        end
-
-        local model = find_exact_model(RS, unit.name, 0)
-        if not model and workspace then model = find_exact_model(workspace, unit.name, 0) end
-
-        if model then
-            local clone = model:Clone()
-            clone.Parent = workspace
-            local pp = clone.PrimaryPart or clone:FindFirstChildWhichIsA("BasePart")
-            if pp then clone:PivotTo(CFrame.new(basePos)) end
-            print("[Aryze] spawn model:", unit.name)
-        else
-            local part = Instance.new("Part")
-            part.Size = Vector3.new(4, 4, 4)
-            part.Position = basePos
-            part.Anchored = true
-            part.Color = RARITY_COLOR[unit.rarity or "COMMON"] or CONFIG.accent
-            part.Material = Enum.Material.Neon
-            part.Name = "AryzePreview_" .. unit.name
-            part.Parent = workspace
-            local bb = Instance.new("BillboardGui")
-            bb.Size = UDim2.new(0, 140, 0, 40); bb.StudsOffset = Vector3.new(0, 3, 0)
-            bb.Parent = part
-            local tl = Instance.new("TextLabel")
-            tl.Text = unit.name; tl.Size = UDim2.new(1, 0, 1, 0)
-            tl.BackgroundTransparency = 1; tl.TextColor3 = Color3.new(1,1,1)
-            tl.Font = Enum.Font.GothamBold; tl.TextScaled = true; tl.Parent = bb
-            print("[Aryze] spawn placeholder:", unit.name)
-        end
-    end)
-
-    return { refresh = refresh, selected = function() return selected end }
-end
-
-local UNITS_UI  = build_grid_page(pages["Units"],  function() return UNIT_POOL  end, function() end)
-local CRATES_UI = build_grid_page(pages["Crates"], function() return CRATE_POOL end, function() end)
-
--- =========================================================
--- CURRENCY TAB (real counter hook + sync)
--- =========================================================
+-- CURRENCY tab
 local curPage = pages["Currency"]
-
 local baseAmount = 0
 if #CUR_OBJS.labels > 0 then
     baseAmount = tonumber((CUR_OBJS.labels[1].Text or ""):gsub("[^%d]", "")) or 0
 elseif #CUR_OBJS.values > 0 then
     baseAmount = tonumber(CUR_OBJS.values[1].Value) or 0
 end
-
 local currentAmount = baseAmount
 
 local function set_currency(newVal)
@@ -672,7 +594,6 @@ dupAll.MouseButton1Click:Connect(function()
     currentAmount = currentAmount + amount
     curLabel2.Text = "current: " .. fmt(currentAmount)
     set_currency(currentAmount)
-
     status.Text = ("status: %s → %s"):format(fmt(before), fmt(currentAmount))
     print("[Aryze] CURRENCY:", currentCur, "->", currentAmount)
 
@@ -703,11 +624,8 @@ task.spawn(function()
     end
 end)
 
--- =========================================================
--- TRADE TAB
--- =========================================================
+-- TRADE tab
 local tradePage = pages["Trade"]
-
 local function offerPanel(pos, title)
     local f = Instance.new("Frame")
     f.Size = UDim2.new(0.42, -4, 1, -110); f.Position = pos
@@ -718,7 +636,6 @@ local function offerPanel(pos, title)
     tl.TextSize = 13
     return f
 end
-
 local offerL = offerPanel(UDim2.new(0, 0, 0, 0), "Your Offer")
 local offerR = offerPanel(UDim2.new(0.58, 0, 0, 0), "Their Offer")
 
@@ -741,10 +658,6 @@ end
 
 local fakeOffer = button(tradePage, "Fake Offer", UDim2.new(0, 110, 0, 26))
 fakeOffer.Position = UDim2.new(0.42, 0, 0, 0)
-fakeOffer.MouseButton1Click:Connect(function()
-    local u = UNITS_UI.selected() or CRATES_UI.selected()
-    if u then addOfferItem(offerL, u) end
-end)
 
 local unready = button(tradePage, "Unready", UDim2.new(0.42, -4, 0, 30), CONFIG.green)
 unready.Position = UDim2.new(0, 0, 1, -34)
@@ -784,10 +697,254 @@ unready.MouseButton1Click:Connect(function()
 end)
 
 -- =========================================================
--- SETTINGS TAB
+-- FLY-TO-INVENTORY (visual only)
 -- =========================================================
-local setPage = pages["Settings"]
+local flyLayer = Instance.new("Frame")
+flyLayer.Size = UDim2.new(1, 0, 1, 0)
+flyLayer.BackgroundTransparency = 1
+flyLayer.ZIndex = 50
+flyLayer.Parent = gui
 
+local function fly_icon_to_inventory(unit, from_pos)
+    local target = Vector2.new(0.5, 0.95)  -- примерно низ экрана (HUD)
+    local vp = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(0, 56, 0, 56)
+    f.Position = UDim2.new(0, from_pos.X - 28, 0, from_pos.Y - 28)
+    f.BackgroundColor3 = CONFIG.panel2
+    f.BorderSizePixel = 0
+    f.ZIndex = 51
+    f.Parent = flyLayer
+    corner(f, 10); stroke(f, CONFIG.accent, 1)
+
+    if unit.icon and unit.icon ~= "" then
+        local ic = Instance.new("ImageLabel")
+        ic.Size = UDim2.new(1, -4, 1, -4); ic.Position = UDim2.new(0, 2, 0, 2)
+        ic.BackgroundTransparency = 1; ic.Image = unit.icon; ic.Parent = f
+    else
+        local tl = label(f, unit.name:sub(1, 1), UDim2.new(1, 0, 1, 0), CONFIG.text, true)
+        tl.TextXAlignment = Enum.TextXAlignment.Center
+        tl.TextSize = 22
+    end
+
+    local target_pos = UDim2.new(target.X, -28, target.Y, -28)
+    local tw = TweenService:Create(f, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.InOut), {
+        Position = target_pos,
+        Size = UDim2.new(0, 24, 0, 24),
+        BackgroundTransparency = 1,
+    })
+    tw:Play()
+    tw.Completed:Connect(function()
+        f:Destroy()
+    end)
+end
+
+-- =========================================================
+-- SPAWN ANIMATION
+-- =========================================================
+local function spawn_with_animation(model, basePos, unit)
+    local clone = model:Clone()
+    clone.Parent = workspace
+    local pp = clone.PrimaryPart or clone:FindFirstChildWhichIsA("BasePart")
+    if not pp then return end
+
+    clone:PivotTo(CFrame.new(basePos))
+    local origCF = pp.CFrame
+
+    if CONFIG.spawn_anim then
+        local function set_all_anchored(val)
+            for _, d in ipairs(clone:GetDescendants()) do
+                if d:IsA("BasePart") then d.Anchored = val end
+            end
+        end
+        set_all_anchored(true)
+
+        local original_sizes = {}
+        for _, d in ipairs(clone:GetDescendants()) do
+            if d:IsA("BasePart") then original_sizes[d] = d.Size end
+        end
+
+        local att = Instance.new("Attachment")
+        att.Parent = pp
+        local pe = Instance.new("ParticleEmitter")
+        pe.Texture = "rbxassetid://243660364"
+        pe.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.6), NumberSequenceKeypoint.new(1, 0) })
+        pe.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.2), NumberSequenceKeypoint.new(1, 1) })
+        local rcol = RARITY_COLOR[unit.rarity or "COMMON"] or CONFIG.accent
+        pe.Color = ColorSequence.new(rcol)
+        pe.Lifetime = NumberRange.new(0.4, 0.7)
+        pe.Rate = 40
+        pe.Speed = NumberRange.new(4, 8)
+        pe.SpreadAngle = Vector2.new(180, 180)
+        pe.Parent = att
+        pe.Enabled = true
+
+        for d, sz in pairs(original_sizes) do
+            d.Size = sz * 0.1
+        end
+
+        task.spawn(function()
+            task.wait(0.06)
+            for d, sz in pairs(original_sizes) do
+                local tw = TweenService:Create(d, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Size = sz })
+                tw:Play()
+            end
+        end)
+
+        task.spawn(function()
+            local steps = 24
+            for i = 1, steps do
+                if not pp or not pp.Parent then break end
+                pp.CFrame = CFrame.new(origCF.Position) * CFrame.Angles(0, math.rad(i * 15), 0)
+                task.wait(0.015)
+            end
+            if pp and pp.Parent then pp.CFrame = origCF end
+        end)
+
+        task.wait(0.5)
+        pe.Enabled = false
+        task.wait(1)
+        att:Destroy()
+    end
+
+    -- project 3D basePos to screen, fly icon to inventory
+    local cam = workspace.CurrentCamera
+    if cam then
+        local ok, screenPos, onScreen = pcall(function()
+            local v = cam:WorldToViewportPoint(basePos)
+            return Vector2.new(v.X, v.Y), v.Z > 0
+        end)
+        if ok and screenPos then
+            fly_icon_to_inventory(unit, screenPos)
+        else
+            fly_icon_to_inventory(unit, Vector2.new(640, 360))
+        end
+    else
+        fly_icon_to_inventory(unit, Vector2.new(640, 360))
+    end
+
+    print("[Aryze] spawned model:", model.Name)
+end
+
+-- =========================================================
+-- UNIFIED GRID BUILDER (Spawn only, no Dup)
+-- =========================================================
+local function build_grid_page(page, get_pool, on_select)
+    local search = Instance.new("TextBox")
+    search.Size = UDim2.new(1, -110, 0, 30); search.Position = UDim2.new(0, 0, 0, 0)
+    search.BackgroundColor3 = CONFIG.panel; search.TextColor3 = CONFIG.text
+    search.PlaceholderText = "Search name/rarity..."; search.Text = ""
+    search.Font = Enum.Font.Gotham; search.TextSize = 12; search.Parent = page
+    corner(search, 8); stroke(search, Color3.fromRGB(60,60,70), 1)
+
+    local spawnBtn = button(page, "Spawn", UDim2.new(0, 100, 0, 30))
+    spawnBtn.Position = UDim2.new(1, -100, 0, 0)
+    spawnBtn.BackgroundColor3 = CONFIG.accent; spawnBtn.TextColor3 = Color3.fromRGB(20,20,20)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.new(1, 0, 1, -40); scroll.Position = UDim2.new(0, 0, 0, 36)
+    scroll.BackgroundTransparency = 1; scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 6; scroll.ScrollBarImageColor3 = CONFIG.accent
+    scroll.Parent = page
+
+    local grid = Instance.new("UIGridLayout")
+    grid.CellSize = UDim2.new(0.5, -6, 0, 68)
+    grid.CellPadding = UDim2.new(0, 8, 0, 8)
+    grid.Parent = scroll
+
+    local selected
+    local function refresh()
+        for _, c in ipairs(scroll:GetChildren()) do
+            if c:IsA("TextButton") then c:Destroy() end
+        end
+        local q = search.Text:lower()
+        local pool = get_pool()
+        for _, u in ipairs(pool) do
+            if q == "" or u.name:lower():find(q, 1, true)
+                or (u.rarity or ""):lower():find(q, 1, true) then
+                local card = Instance.new("TextButton")
+                card.BackgroundColor3 = CONFIG.panel; card.Text = ""
+                card.AutoButtonColor = true; card.Parent = scroll
+                corner(card, 10); stroke(card, Color3.fromRGB(60,60,70), 1)
+
+                local has_icon = (u.icon and u.icon ~= "")
+                local has_model = (u.model ~= nil)
+
+                if has_icon or has_model then
+                    local slot = Instance.new("Frame")
+                    slot.Size = UDim2.new(0, 48, 0, 48); slot.Position = UDim2.new(0, 6, 0.5, -24)
+                    slot.BackgroundColor3 = CONFIG.panel2; slot.BorderSizePixel = 0
+                    slot.Parent = card; corner(slot, 8); stroke(slot, Color3.fromRGB(80,80,90), 1)
+
+                    if has_icon then
+                        local ic = Instance.new("ImageLabel")
+                        ic.Size = UDim2.new(1, -4, 1, -4); ic.Position = UDim2.new(0, 2, 0, 2)
+                        ic.BackgroundTransparency = 1; ic.Image = u.icon; ic.Parent = slot
+                    elseif has_model then
+                        local ok = pcall(function()
+                            make_viewport_icon(slot, u.model, 44)
+                        end)
+                        if not ok then
+                            local fallback = label(slot, "?", UDim2.new(1, 0, 1, 0), CONFIG.dim, true)
+                            fallback.TextXAlignment = Enum.TextXAlignment.Center
+                        end
+                    end
+                end
+
+                local nmX = (has_icon or has_model) and 62 or 8
+                local nm = label(card, u.name, UDim2.new(1, -nmX - 4, 0, 34), CONFIG.text, true)
+                nm.Position = UDim2.new(0, nmX, 0, 6); nm.TextSize = 11
+                nm.TextWrapped = true
+
+                local rcol = RARITY_COLOR[u.rarity or "COMMON"] or CONFIG.accent
+                local r = label(card, u.rarity or "", UDim2.new(1, -nmX - 4, 0, 14), rcol)
+                r.Position = UDim2.new(0, nmX, 1, -20); r.TextSize = 10
+
+                card.MouseButton1Click:Connect(function()
+                    selected = u
+                    on_select(u)
+                    for _, ch in ipairs(scroll:GetChildren()) do
+                        if ch:IsA("TextButton") then
+                            ch.BackgroundColor3 = CONFIG.panel
+                            local s = ch:FindFirstChildOfClass("UIStroke")
+                            if s then s.Color = Color3.fromRGB(60,60,70) end
+                        end
+                    end
+                    card.BackgroundColor3 = Color3.fromRGB(55, 46, 30)
+                    local s = card:FindFirstChildOfClass("UIStroke")
+                    if s then s.Color = CONFIG.accent end
+                end)
+            end
+        end
+    end
+
+    search:GetPropertyChangedSignal("Text"):Connect(refresh)
+    refresh()
+
+    spawnBtn.MouseButton1Click:Connect(function()
+        if not selected then print("[Aryze] nothing selected"); return end
+        local unit = selected
+        local basePos = Vector3.new(0, 5, 0)
+        local chr = LocalPlayer.Character
+        local hrp = chr and chr:FindFirstChild("HumanoidRootPart")
+        if hrp then basePos = (hrp.CFrame * CFrame.new(0, 0, -6)).p end
+
+        local model = unit.model or find_model_in(RS, unit.name, 0)
+        if not model and workspace then model = find_model_in(workspace, unit.name, 0) end
+
+        if model then
+            spawn_with_animation(model, basePos, unit)
+        else
+            print("[Aryze] model NOT found for " .. unit.name .. " — no fallback cube, spawn skipped")
+        end
+    end)
+
+    return { refresh = refresh, selected = function() return selected end }
+end
+
+-- SETTINGS
+local setPage = pages["Settings"]
 local function toggle(name, key, pos)
     local f = Instance.new("Frame")
     f.Size = UDim2.new(1, 0, 0, 34); f.Position = pos
@@ -813,20 +970,23 @@ local function toggle(name, key, pos)
 end
 
 toggle("Safe Mode (no FireServer)", "safe_mode", UDim2.new(0, 0, 0, 0))
+toggle("Spawn Animation", "spawn_anim", UDim2.new(0, 0, 0, 40))
 
 local reBtn = button(setPage, "Re-scan Remotes", UDim2.new(0, 160, 0, 32))
-reBtn.Position = UDim2.new(0, 0, 0, 42); reBtn.BackgroundColor3 = CONFIG.panel2
+reBtn.Position = UDim2.new(0, 0, 0, 84); reBtn.BackgroundColor3 = CONFIG.panel2
 reBtn.MouseButton1Click:Connect(function()
-    found = { trade = {}, dup = {}, gem = {}, unit = {}, spawn = {} }
-    scan(RS); if workspace then scan(workspace) end; if LocalPlayer then scan(LocalPlayer) end
-    print("[Aryze] rescan: trade="..#found.trade.." dup="..#found.dup..
-          " currency="..#found.gem.." unit="..#found.unit.." spawn="..#found.spawn)
+    found = { trade = {}, gem = {}, unit = {}, spawn = {} }
+    pcall(function() scan(RS) end)
+    pcall(function() if workspace then scan(workspace) end end)
+    pcall(function() if LocalPlayer then scan(LocalPlayer) end end)
+    print("[Aryze] rescan: trade="..#found.trade.." currency="..#found.gem..
+          " unit="..#found.unit.." spawn="..#found.spawn)
     reBtn.Text = "Rescanned ("..#found.gem.." curr)"
     task.wait(1.5); reBtn.Text = "Re-scan Remotes"
 end)
 
 local unitRescan = button(setPage, "Re-discover Units+Crates", UDim2.new(0, 200, 0, 32))
-unitRescan.Position = UDim2.new(0, 0, 0, 82); unitRescan.BackgroundColor3 = CONFIG.panel2
+unitRescan.Position = UDim2.new(0, 0, 0, 124); unitRescan.BackgroundColor3 = CONFIG.panel2
 unitRescan.MouseButton1Click:Connect(function()
     UNIT_POOL, CRATE_POOL = {}, {}
     SEEN_U, SEEN_C = {}, {}
@@ -834,19 +994,36 @@ unitRescan.MouseButton1Click:Connect(function()
         if is_crate_name(n) then add_crate(n, "CRATE", "")
         else add_unit(n, rarity_of(n), "") end
     end
-    scan_tree(RS, 0); if workspace then scan_tree(workspace, 0) end
+    pcall(function() scan_tree(RS, 0) end)
+    pcall(function() if workspace then scan_tree(workspace, 0) end end)
+    for _, u in ipairs(UNIT_POOL) do
+        if not u.model then u.model = find_model_in(RS, u.name, 0) end
+        if u.icon == "" then
+            local img, m = find_icon_in(RS, u.name, 0)
+            if img then u.icon = img end
+            if m and not u.model then u.model = m end
+        end
+    end
+    for _, c in ipairs(CRATE_POOL) do
+        if not c.model then c.model = find_model_in(RS, c.name, 0) end
+        if c.icon == "" then
+            local img, m = find_icon_in(RS, c.name, 0)
+            if img then c.icon = img end
+            if m and not c.model then c.model = m end
+        end
+    end
     table.sort(UNIT_POOL, function(a, b)
         return (order[a.rarity] or 8) < (order[b.rarity] or 8)
     end)
-    UNITS_UI.refresh()
-    CRATES_UI.refresh()
+    if UNITS_UI then UNITS_UI.refresh() end
+    if CRATES_UI then CRATES_UI.refresh() end
     print("[Aryze] re-discovered: units="..#UNIT_POOL.." crates="..#CRATE_POOL)
     unitRescan.Text = ("units %d · crates %d"):format(#UNIT_POOL, #CRATE_POOL)
     task.wait(1.5); unitRescan.Text = "Re-discover Units+Crates"
 end)
 
 local curRescan = button(setPage, "Re-find Currency", UDim2.new(0, 200, 0, 32))
-curRescan.Position = UDim2.new(0, 0, 0, 122); curRescan.BackgroundColor3 = CONFIG.panel2
+curRescan.Position = UDim2.new(0, 0, 0, 164); curRescan.BackgroundColor3 = CONFIG.panel2
 curRescan.MouseButton1Click:Connect(function()
     CUR_OBJS = { labels = {}, values = {} }
     local keywords = { "gem", "coin", "ticket", "cash", "currency", "money", "credit", "crystal" }
@@ -856,7 +1033,7 @@ curRescan.MouseButton1Click:Connect(function()
         return false
     end
     local function scan_cur(inst, depth)
-        if depth > 6 or not inst then return end
+        if depth > 6 or not inst or not inst.IsA then return end
         local ok, cls = pcall(function() return inst.ClassName end)
         if not ok then return end
         if cls == "TextLabel" and match(inst.Name) then
@@ -866,7 +1043,8 @@ curRescan.MouseButton1Click:Connect(function()
         end
         for _, c in ipairs(inst:GetChildren()) do scan_cur(c, depth + 1) end
     end
-    scan_cur(RS, 0); if workspace then scan_cur(workspace, 0) end
+    pcall(function() scan_cur(RS, 0) end)
+    pcall(function() if workspace then scan_cur(workspace, 0) end end)
     pcall(function() scan_cur(LocalPlayer, 0) end)
     pcall(function() scan_cur(LocalPlayer:WaitForChild("PlayerGui", 2), 0) end)
     print(("[Aryze] currency objects: labels=%d values=%d"):format(#CUR_OBJS.labels, #CUR_OBJS.values))
@@ -874,7 +1052,22 @@ curRescan.MouseButton1Click:Connect(function()
     task.wait(1.5); curRescan.Text = "Re-find Currency"
 end)
 
--- =========================================================
--- LOADED
--- =========================================================
-print("[Aryze] v7 loaded. touch-drag top strip · – shrink · × close. safe_mode="..tostring(CONFIG.safe_mode))
+-- UNITS/CRATES build
+local UNITS_UI, CRATES_UI
+local ok1, r1 = pcall(function()
+    return build_grid_page(pages["Units"], function() return UNIT_POOL end, function() end)
+end)
+if ok1 then UNITS_UI = r1 else print("[Aryze] UNITS_UI error:", r1) end
+
+local ok2, r2 = pcall(function()
+    return build_grid_page(pages["Crates"], function() return CRATE_POOL end, function() end)
+end)
+if ok2 then CRATES_UI = r2 else print("[Aryze] CRATES_UI error:", r2) end
+
+fakeOffer.MouseButton1Click:Connect(function()
+    local u = UNITS_UI and UNITS_UI.selected() or (CRATES_UI and CRATES_UI.selected())
+    if u then addOfferItem(offerL, u) end
+end)
+
+showTab("Units")
+print("[Aryze] v12 loaded. Units/Crates = Spawn only · icon flies to inventory · safe_mode="..tostring(CONFIG.safe_mode))
