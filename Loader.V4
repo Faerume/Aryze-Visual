@@ -1,9 +1,8 @@
 -- language: Lua (Luau), executor LocalScript — Arceus mobile-safe
 -- target: Roblox, Toilet Tower Defense
 -- NOTE: клиентский скрипт. Визуал локальный. Серверная валидация TTD остаётся.
--- Features: Aryze Hub v5, auto unit+crate discovery, separate Crates tab,
---           touch-drag, corner resize, permanent close, currency selector,
---           spawn preview, trade sim, live remote calls.
+-- Features: Aryze Hub v7 — real currency counter hook, touch-drag, shrink,
+--           permanent close, clean unit/crate pool, spawn preview, trade sim.
 
 local CONFIG = {
     accent      = Color3.fromRGB(245, 166, 35),
@@ -18,8 +17,9 @@ local CONFIG = {
     safe_mode   = false,
     dup_repeats = 12,
     spam_delay  = 0.04,
-    min_w       = 360,
-    min_h       = 260,
+    min_w       = 340,
+    min_h       = 240,
+    shrink_step = 40,
 }
 
 local Players      = game:GetService("Players")
@@ -81,77 +81,40 @@ print("[Aryze] remotes: trade="..#found.trade.." dup="..#found.dup..
       " currency="..#found.gem.." unit="..#found.unit.." spawn="..#found.spawn)
 
 -- =========================================================
--- AUTO UNIT + CRATE DISCOVERY
+-- WHITELIST + FILTER
 -- =========================================================
-local UNIT_POOL  = {}
-local CRATE_POOL = {}
-local SEEN_U, SEEN_C = {}, {}
+local WHITELIST = {
+    "Cameraman", "Speakerman", "TV Man", "Plungerman",
+    "Large Cameraman", "Large Speakerman", "Large TV Man", "Large Plungerman",
+    "Camera Crate", "Speaker Crate", "TV Crate", "Plunger Crate",
+    "Titan Cameraman", "Titan Speakerman", "Titan TV Man", "Titan Plungerman",
+    "G-Man", "Cameraman HQ",
+    "Mythic Cameraman", "Mythic Speakerman", "Mythic TV Man",
+    "Upgraded Titan Cameraman", "Upgraded Titan TV Man",
+    "Chained Watchman Of Doom", "Executioner Speakerman",
+    "Futuristic G-Man", "Omega Reactor Overlord", "Plasma Titan Cameraman",
+    "Puppet Master TV Man", "Summer Juggernaut", "Titan Abomination",
+}
+
+local NOISE_PATTERNS = {
+    "effect", "slash", "firework", "orb", "rewind", "clockman",
+    "particle", "trail", "aura", "beam", "flash", "vfx", "sfx",
+    "music", "sound", "icon", "thumbnail", "preview", "template",
+    "_white", "_blue", "_red", "_green", "_yellow", "part", "hitbox",
+}
+
+local function is_noise(name)
+    local n = name:lower()
+    for _, p in ipairs(NOISE_PATTERNS) do
+        if n:find(p, 1, true) then return true end
+    end
+    return false
+end
 
 local function is_crate_name(name)
     local n = name:lower()
     return n:find("crate", 1, true) or n:find("box", 1, true)
         or n:find("case", 1, true) or n:find("pack", 1, true)
-        or n:find("capsule", 1, true) or n:find("chest", 1, true)
-end
-
-local function classify(name)
-    local n = name:lower()
-    if is_crate_name(name) then return "CRATE" end
-    if n:find("cameraman", 1, true) or n:find("camera", 1, true) then return "CAMERAMAN" end
-    if n:find("speaker", 1, true) then return "SPEAKERMAN" end
-    if n:find("tv", 1, true) or n:find("television", 1, true) then return "TVMAN" end
-    if n:find("plunger", 1, true) then return "PLUNGERMAN" end
-    if n:find("titan", 1, true) then return "TITAN" end
-    if n:find("g-man", 1, true) or n:find("gman", 1, true) then return "GMAN" end
-    return nil
-end
-
-local function add_unit(name, rarity, icon)
-    if SEEN_U[name] then
-        local u = UNIT_POOL[SEEN_U[name]]
-        if icon and icon ~= "" then u.icon = icon end
-        if rarity and rarity ~= "UNKNOWN" then u.rarity = rarity end
-        return
-    end
-    local idx = #UNIT_POOL + 1
-    SEEN_U[name] = idx
-    UNIT_POOL[idx] = { name = name, rarity = rarity or "UNKNOWN", icon = icon or "" }
-end
-
-local function add_crate(name, rarity, icon)
-    if SEEN_C[name] then
-        local c = CRATE_POOL[SEEN_C[name]]
-        if icon and icon ~= "" then c.icon = icon end
-        return
-    end
-    local idx = #CRATE_POOL + 1
-    SEEN_C[name] = idx
-    CRATE_POOL[idx] = { name = name, rarity = rarity or "CRATE", icon = icon or "" }
-end
-
-local function scan_tree(root, depth)
-    if depth > 5 or not root then return end
-    for _, ch in ipairs(root:GetChildren()) do
-        local ok, isThing = pcall(function()
-            return ch:IsA("Model") or ch:IsA("MeshPart") or ch:IsA("Part")
-        end)
-        if ok and isThing then
-            if is_crate_name(ch.Name) then
-                add_crate(ch.Name)
-            else
-                local kind = classify(ch.Name)
-                if kind then add_unit(ch.Name) end
-            end
-        end
-        if ch:IsA("ImageLabel") or ch:IsA("Decal") or ch:IsA("Texture") or ch:IsA("ImageButton") then
-            local img = ch:IsA("Decal") and ch.Texture or ch.Image
-            if img and img ~= "" and ch.Name and ch.Name ~= "" then
-                if is_crate_name(ch.Name) then add_crate(ch.Name, "CRATE", img)
-                else add_unit(ch.Name, nil, img) end
-            end
-        end
-        scan_tree(ch, depth + 1)
-    end
 end
 
 local function rarity_of(name)
@@ -165,82 +128,120 @@ local function rarity_of(name)
     return "COMMON"
 end
 
-local function enrich_rarity()
-    local rarities = { "common", "uncommon", "rare", "epic", "legendary", "mythic", "celestial" }
-    local function walk(inst, depth)
-        if depth > 4 or not inst then return end
-        local nm = inst.Name:lower()
-        local rfound
-        for _, r in ipairs(rarities) do
-            if nm:find(r, 1, true) then rfound = r:upper() break end
-        end
-        if rfound then
-            local p = inst.Parent and inst.Parent.Name
-            if p then
-                if SEEN_U[p] then UNIT_POOL[SEEN_U[p]].rarity = rfound end
-                if SEEN_C[p] then CRATE_POOL[SEEN_C[p]].rarity = rfound end
+local UNIT_POOL  = {}
+local CRATE_POOL = {}
+local SEEN_U, SEEN_C = {}, {}
+
+local function add_unit(name, rarity, icon)
+    if SEEN_U[name] then
+        local u = UNIT_POOL[SEEN_U[name]]
+        if icon and icon ~= "" then u.icon = icon end
+        if rarity and rarity ~= "UNKNOWN" then u.rarity = rarity end
+        return
+    end
+    local idx = #UNIT_POOL + 1
+    SEEN_U[name] = idx
+    UNIT_POOL[idx] = { name = name, rarity = rarity or rarity_of(name), icon = icon or "" }
+end
+
+local function add_crate(name, rarity, icon)
+    if SEEN_C[name] then
+        local c = CRATE_POOL[SEEN_C[name]]
+        if icon and icon ~= "" then c.icon = icon end
+        return
+    end
+    local idx = #CRATE_POOL + 1
+    SEEN_C[name] = idx
+    CRATE_POOL[idx] = { name = name, rarity = rarity or "CRATE", icon = icon or "" }
+end
+
+for _, n in ipairs(WHITELIST) do
+    if is_crate_name(n) then add_crate(n, "CRATE", "")
+    else add_unit(n, rarity_of(n), "") end
+end
+
+local function scan_tree(root, depth)
+    if depth > 5 or not root then return end
+    for _, ch in ipairs(root:GetChildren()) do
+        local ok, isThing = pcall(function()
+            return ch:IsA("Model") or ch:IsA("MeshPart") or ch:IsA("Part")
+        end)
+        if ok and isThing and ch.Name and ch.Name ~= "" and not is_noise(ch.Name) then
+            local n = ch.Name
+            local looks_like_unit = n:lower():find("cameraman", 1, true) or n:lower():find("speaker", 1, true)
+                or n:lower():find("tv", 1, true) or n:lower():find("plunger", 1, true)
+                or n:lower():find("titan", 1, true) or n:lower():find("g-man", 1, true)
+                or is_crate_name(n)
+            if looks_like_unit then
+                if is_crate_name(n) then add_crate(n, "CRATE", "")
+                else add_unit(n, rarity_of(n), "") end
             end
         end
-        for _, c in ipairs(inst:GetChildren()) do walk(c, depth + 1) end
+        if ch:IsA("ImageLabel") or ch:IsA("Decal") or ch:IsA("Texture") or ch:IsA("ImageButton") then
+            local img = ch:IsA("Decal") and ch.Texture or ch.Image
+            if img and img ~= "" and ch.Name and ch.Name ~= "" and not is_noise(ch.Name) then
+                if is_crate_name(ch.Name) then add_crate(ch.Name, "CRATE", img)
+                else
+                    for _, u in ipairs(UNIT_POOL) do
+                        if u.name:lower() == ch.Name:lower() then u.icon = img end
+                    end
+                end
+            end
+        end
+        scan_tree(ch, depth + 1)
     end
-    walk(RS, 0); if workspace then walk(workspace, 0) end
 end
 
-local function rebuild_pools()
-    UNIT_POOL, CRATE_POOL = {}, {}
-    SEEN_U, SEEN_C = {}, {}
-    scan_tree(RS, 0); if workspace then scan_tree(workspace, 0) end
-    enrich_rarity()
-    for _, u in ipairs(UNIT_POOL) do
-        if u.rarity == "UNKNOWN" then u.rarity = rarity_of(u.name) end
+scan_tree(RS, 0); if workspace then scan_tree(workspace, 0) end
+
+local order = { CELESTIAL=1, MYTHIC=2, LEGENDARY=3, EPIC=4, RARE=5, UNCOMMON=6, COMMON=7, UNKNOWN=8 }
+table.sort(UNIT_POOL, function(a, b)
+    return (order[a.rarity] or 8) < (order[b.rarity] or 8)
+end)
+
+print("[Aryze] pool: units="..#UNIT_POOL.." crates="..#CRATE_POOL)
+
+-- =========================================================
+-- CURRENCY OBJECT DISCOVERY (real game counter)
+-- =========================================================
+local CUR_OBJS = { labels = {}, values = {} }
+
+do
+    local keywords = { "gem", "coin", "ticket", "cash", "currency", "money", "credit", "crystal" }
+
+    local function match(name)
+        local n = (name or ""):lower()
+        for _, kw in ipairs(keywords) do
+            if n:find(kw, 1, true) then return true end
+        end
+        return false
     end
-    for _, c in ipairs(CRATE_POOL) do
-        if c.rarity == "UNKNOWN" or c.rarity == "" then c.rarity = "CRATE" end
+
+    local function scan_cur(inst, depth)
+        if depth > 6 or not inst then return end
+        local ok, cls = pcall(function() return inst.ClassName end)
+        if not ok then return end
+
+        if cls == "TextLabel" and match(inst.Name) then
+            table.insert(CUR_OBJS.labels, inst)
+        elseif (cls == "IntValue" or cls == "NumberValue") and match(inst.Name) then
+            table.insert(CUR_OBJS.values, inst)
+        elseif cls == "TextLabel" then
+            local pn = inst.Parent and inst.Parent.Name or ""
+            if match(pn) and tonumber((inst.Text or ""):gsub("[^%d]", "")) then
+                table.insert(CUR_OBJS.labels, inst)
+            end
+        end
+        for _, c in ipairs(inst:GetChildren()) do scan_cur(c, depth + 1) end
     end
-    table.sort(UNIT_POOL, function(a, b)
-        local order = { CELESTIAL=1, MYTHIC=2, LEGENDARY=3, EPIC=4, RARE=5, UNCOMMON=6, COMMON=7, UNKNOWN=8 }
-        return (order[a.rarity] or 8) < (order[b.rarity] or 8)
-    end)
+
+    scan_cur(RS, 0)
+    if workspace then scan_cur(workspace, 0) end
+    pcall(function() scan_cur(LocalPlayer, 0) end)
+    pcall(function() scan_cur(LocalPlayer:WaitForChild("PlayerGui", 2), 0) end)
 end
 
-rebuild_pools()
-
-if #UNIT_POOL == 0 then
-    UNIT_POOL = {
-        { name = "Cameraman", rarity = "COMMON", icon = "" },
-        { name = "Speakerman", rarity = "COMMON", icon = "" },
-        { name = "TV Man", rarity = "COMMON", icon = "" },
-        { name = "Plungerman", rarity = "COMMON", icon = "" },
-        { name = "Large Cameraman", rarity = "UNCOMMON", icon = "" },
-        { name = "Large Speakerman", rarity = "UNCOMMON", icon = "" },
-        { name = "Large TV Man", rarity = "UNCOMMON", icon = "" },
-        { name = "Large Plungerman", rarity = "UNCOMMON", icon = "" },
-        { name = "Titan Cameraman", rarity = "RARE", icon = "" },
-        { name = "Titan Speakerman", rarity = "RARE", icon = "" },
-        { name = "Titan TV Man", rarity = "EPIC", icon = "" },
-        { name = "G-Man", rarity = "EPIC", icon = "" },
-        { name = "Upgraded Titan Cameraman", rarity = "LEGENDARY", icon = "" },
-        { name = "Chained Watchman Of Doom", rarity = "CELESTIAL", icon = "" },
-        { name = "Executioner Speakerman", rarity = "CELESTIAL", icon = "" },
-        { name = "Omega Reactor Overlord", rarity = "CELESTIAL", icon = "" },
-        { name = "Plasma Titan Cameraman", rarity = "CELESTIAL", icon = "" },
-        { name = "Titan Abomination", rarity = "CELESTIAL", icon = "" },
-    }
-end
-
-if #CRATE_POOL == 0 then
-    CRATE_POOL = {
-        { name = "Camera Crate",  rarity = "CRATE", icon = "" },
-        { name = "Speaker Crate", rarity = "CRATE", icon = "" },
-        { name = "TV Crate",      rarity = "CRATE", icon = "" },
-        { name = "Plunger Crate", rarity = "CRATE", icon = "" },
-    }
-end
-
-print("[Aryze] discovered: units="..#UNIT_POOL.." crates="..#CRATE_POOL)
-for _, c in ipairs(CRATE_POOL) do
-    if c.icon ~= "" then print("  · crate", c.name, "icon=", c.icon) end
-end
+print(("[Aryze] currency objects: labels=%d values=%d"):format(#CUR_OBJS.labels, #CUR_OBJS.values))
 
 -- =========================================================
 -- GUI HELPERS
@@ -300,7 +301,6 @@ corner(root, 14); stroke(root, Color3.fromRGB(55,55,65), 1)
 local header = Instance.new("Frame")
 header.Size = UDim2.new(1, 0, 0, 40)
 header.BackgroundTransparency = 1
-header.Active = true
 header.Parent = root
 
 local logo = label(header, "Aryze Hub", UDim2.new(0, 120, 1, 0), CONFIG.accent, true)
@@ -316,109 +316,73 @@ closeBtn.MouseButton1Click:Connect(function()
     print("[Aryze] GUI closed (destroyed, no reopen)")
 end)
 
+local shrinkBtn = button(header, "–", UDim2.new(0, 34, 0, 34), CONFIG.panel)
+shrinkBtn.Position = UDim2.new(1, -80, 0, 3); shrinkBtn.TextSize = 22
+shrinkBtn.MouseButton1Click:Connect(function()
+    local w = math.max(CONFIG.min_w, root.Size.X.Offset - CONFIG.shrink_step)
+    local h = math.max(CONFIG.min_h, root.Size.Y.Offset - CONFIG.shrink_step)
+    root.Size = UDim2.new(0, w, 0, h)
+end)
+
 -- =========================================================
--- MOBILE DRAG
+-- TOUCH DRAG (3-way)
 -- =========================================================
 do
-    local dragging = false
-    local dragStart, startPos
+    local dragging, dragStart, startPos
 
-    local function over_header(pos)
-        local abs = root.AbsolutePosition
-        local sz  = root.AbsoluteSize
-        local hx0, hx1 = abs.X, abs.X + sz.X - 48
-        local hy0, hy1 = abs.Y, abs.Y + 40
-        return pos.X >= hx0 and pos.X <= hx1 and pos.Y >= hy0 and pos.Y <= hy1
+    local function in_drag_zone(pos)
+        local ap = root.AbsolutePosition
+        local as = root.AbsoluteSize
+        local x0, x1 = ap.X, ap.X + as.X - 90
+        local y0, y1 = ap.Y, ap.Y + 44
+        return pos.X >= x0 and pos.X <= x1 and pos.Y >= y0 and pos.Y <= y1
     end
 
-    UIS.InputBegan:Connect(function(input, gp)
-        if gp then return end
-        if input.UserInputType == Enum.UserInputType.Touch
-            or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            if over_header(input.Position) then
-                dragging = true
-                dragStart = input.Position
-                startPos  = root.Position
-            end
+    local function start_drag(pos)
+        if in_drag_zone(pos) then
+            dragging = true
+            dragStart = pos
+            startPos = root.Position
         end
-    end)
+    end
 
-    UIS.InputChanged:Connect(function(input, gp)
+    UIS.TouchStarted:Connect(function(input, gp)
         if gp then return end
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.Touch
-            or input.UserInputType == Enum.UserInputType.MouseMovement then
+        start_drag(input.Position)
+    end)
+    UIS.TouchMoved:Connect(function(input, gp)
+        if gp then return end
+        if dragging then
             local d = input.Position - dragStart
             root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
                                       startPos.Y.Scale, startPos.Y.Offset + d.Y)
         end
     end)
-
-    UIS.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Touch
-            or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            dragging = false
-        end
+    UIS.TouchEnded:Connect(function()
+        dragging = false
     end)
-end
-
--- =========================================================
--- RESIZE GRIP
--- =========================================================
-do
-    local grip = Instance.new("TextButton")
-    grip.Size = UDim2.new(0, 30, 0, 30)
-    grip.Position = UDim2.new(1, -34, 1, -34)
-    grip.BackgroundColor3 = CONFIG.panel2
-    grip.Text = "◢"; grip.TextColor3 = CONFIG.dim; grip.TextSize = 14
-    grip.AutoButtonColor = false
-    grip.Parent = root
-    corner(grip, 6); stroke(grip, Color3.fromRGB(80,80,90), 1)
-
-    local resizing = false
-    local startSize, startInput
-
-    local function over_grip(pos)
-        local ap = grip.AbsolutePosition
-        local as = grip.AbsoluteSize
-        return pos.X >= ap.X and pos.X <= ap.X + as.X
-           and pos.Y >= ap.Y and pos.Y <= ap.Y + as.Y
-    end
 
     UIS.InputBegan:Connect(function(input, gp)
         if gp then return end
-        if input.UserInputType == Enum.UserInputType.Touch
-            or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            if over_grip(input.Position) then
-                resizing = true
-                startSize = root.Size
-                startInput = input.Position
-            end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            start_drag(input.Position)
         end
     end)
-
     UIS.InputChanged:Connect(function(input, gp)
         if gp then return end
-        if not resizing then return end
-        if input.UserInputType == Enum.UserInputType.Touch
-            or input.UserInputType == Enum.UserInputType.MouseMovement then
-            local d = input.Position - startInput
-            root.Size = UDim2.new(
-                startSize.X.Scale, math.max(CONFIG.min_w, startSize.X.Offset + d.X),
-                startSize.Y.Scale, math.max(CONFIG.min_h, startSize.Y.Offset + d.Y))
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local d = input.Position - dragStart
+            root.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                                      startPos.Y.Scale, startPos.Y.Offset + d.Y)
         end
     end)
-
     UIS.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.Touch
-            or input.UserInputType == Enum.UserInputType.MouseButton1 then
-            resizing = false
-        end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
     end)
 end
 
 -- =========================================================
--- TABS (5: Units, Crates, Currency, Trade, Settings)
+-- TABS
 -- =========================================================
 local tabs = { "Units", "Crates", "Currency", "Trade", "Settings" }
 local tabBtns = {}
@@ -458,7 +422,7 @@ for n, b in pairs(tabBtns) do b.MouseButton1Click:Connect(function() showTab(n) 
 showTab("Units")
 
 -- =========================================================
--- UNIFIED GRID BUILDER (used by Units and Crates)
+-- UNIFIED GRID BUILDER
 -- =========================================================
 local function build_grid_page(page, get_pool, on_select)
     local search = Instance.new("TextBox")
@@ -576,32 +540,27 @@ local function build_grid_page(page, get_pool, on_select)
         local hrp = chr and chr:FindFirstChild("HumanoidRootPart")
         if hrp then basePos = (hrp.CFrame * CFrame.new(0, 0, -6)).p end
 
-        local model
-        local function find(container, needle, depth)
-            if depth > 4 or not container then return nil end
+        local function find_exact_model(container, name, depth)
+            if depth > 5 or not container then return nil end
             for _, ch in ipairs(container:GetChildren()) do
-                if ch.Name:lower():find(needle:lower(), 1, true)
-                    and (ch:IsA("Model") or ch:IsA("MeshPart")) then
+                if ch:IsA("Model") and ch.Name == name and ch.PrimaryPart then
                     return ch
                 end
-                local sub = find(ch, needle, depth + 1)
+                local sub = find_exact_model(ch, name, depth + 1)
                 if sub then return sub end
             end
             return nil
         end
-        model = find(RS, unit.name, 0)
-        if not model and workspace then model = find(workspace, unit.name, 0) end
+
+        local model = find_exact_model(RS, unit.name, 0)
+        if not model and workspace then model = find_exact_model(workspace, unit.name, 0) end
 
         if model then
             local clone = model:Clone()
             clone.Parent = workspace
-            if clone:IsA("Model") then
-                local pp = clone.PrimaryPart or clone:FindFirstChildWhichIsA("BasePart")
-                if pp then clone:PivotTo(CFrame.new(basePos)) end
-            elseif clone:IsA("BasePart") then
-                clone.CFrame = CFrame.new(basePos)
-            end
-            print("[Aryze] spawn preview model:", unit.name)
+            local pp = clone.PrimaryPart or clone:FindFirstChildWhichIsA("BasePart")
+            if pp then clone:PivotTo(CFrame.new(basePos)) end
+            print("[Aryze] spawn model:", unit.name)
         else
             local part = Instance.new("Part")
             part.Size = Vector3.new(4, 4, 4)
@@ -625,15 +584,31 @@ local function build_grid_page(page, get_pool, on_select)
     return { refresh = refresh, selected = function() return selected end }
 end
 
--- Units page
-local UNITS_UI = build_grid_page(pages["Units"], function() return UNIT_POOL end, function() end)
--- Crates page
+local UNITS_UI  = build_grid_page(pages["Units"],  function() return UNIT_POOL  end, function() end)
 local CRATES_UI = build_grid_page(pages["Crates"], function() return CRATE_POOL end, function() end)
 
 -- =========================================================
--- CURRENCY TAB
+-- CURRENCY TAB (real counter hook + sync)
 -- =========================================================
 local curPage = pages["Currency"]
+
+local baseAmount = 0
+if #CUR_OBJS.labels > 0 then
+    baseAmount = tonumber((CUR_OBJS.labels[1].Text or ""):gsub("[^%d]", "")) or 0
+elseif #CUR_OBJS.values > 0 then
+    baseAmount = tonumber(CUR_OBJS.values[1].Value) or 0
+end
+
+local currentAmount = baseAmount
+
+local function set_currency(newVal)
+    for _, lbl in ipairs(CUR_OBJS.labels) do
+        pcall(function() lbl.Text = tostring(newVal) end)
+    end
+    for _, val in ipairs(CUR_OBJS.values) do
+        pcall(function() val.Value = newVal end)
+    end
+end
 
 local CUR = { "Gems", "Coins", "Tickets" }
 local currentCur = "Gems"
@@ -662,7 +637,8 @@ curLabel.Position = UDim2.new(0, 0, 0, 36); curLabel.TextSize = 13
 local gemBox = Instance.new("TextBox")
 gemBox.Size = UDim2.new(0, 110, 0, 28); gemBox.Position = UDim2.new(0, 64, 0, 32)
 gemBox.BackgroundColor3 = CONFIG.panel; gemBox.TextColor3 = CONFIG.text
-gemBox.Text = "1000"; gemBox.Font = Enum.Font.Gotham; gemBox.TextSize = 12
+gemBox.Text = tostring(baseAmount > 0 and baseAmount or 1000)
+gemBox.Font = Enum.Font.Gotham; gemBox.TextSize = 12
 gemBox.Parent = curPage; corner(gemBox, 8); stroke(gemBox, Color3.fromRGB(60,60,70), 1)
 
 local plusBtn = button(curPage, "+1000", UDim2.new(0, 72, 0, 28))
@@ -672,8 +648,8 @@ local dupAll = button(curPage, "Dup All", UDim2.new(0, 90, 0, 28))
 dupAll.Position = UDim2.new(1, -90, 0, 32)
 dupAll.BackgroundColor3 = CONFIG.accent; dupAll.TextColor3 = Color3.fromRGB(20,20,20)
 
-local curAmount = 0
-local curLabel2 = label(curPage, "current: 0", UDim2.new(1, 0, 0, 22), CONFIG.accent, true)
+local curLabel2 = label(curPage, "current: " .. tostring(currentAmount),
+    UDim2.new(1, 0, 0, 22), CONFIG.accent, true)
 curLabel2.Position = UDim2.new(0, 0, 0, 72); curLabel2.TextSize = 20
 curLabel2.TextXAlignment = Enum.TextXAlignment.Center
 
@@ -692,10 +668,13 @@ end)
 
 dupAll.MouseButton1Click:Connect(function()
     local amount = tonumber(gemBox.Text) or 1000
-    curAmount = curAmount + amount
-    curLabel2.Text = "current: " .. fmt(curAmount)
-    status.Text = ("status: +%s %s — %d remotes"):format(fmt(amount), currentCur, #found.gem)
-    print("[Aryze] CURRENCY:", currentCur, "+", amount)
+    local before = currentAmount
+    currentAmount = currentAmount + amount
+    curLabel2.Text = "current: " .. fmt(currentAmount)
+    set_currency(currentAmount)
+
+    status.Text = ("status: %s → %s"):format(fmt(before), fmt(currentAmount))
+    print("[Aryze] CURRENCY:", currentCur, "->", currentAmount)
 
     if not CONFIG.safe_mode then
         for _, rem in ipairs(found.gem) do
@@ -709,6 +688,17 @@ dupAll.MouseButton1Click:Connect(function()
                 end)
                 task.wait(CONFIG.spam_delay)
             end
+        end
+    end
+end)
+
+task.spawn(function()
+    while gui.Parent do
+        task.wait(0.5)
+        for _, lbl in ipairs(CUR_OBJS.labels) do
+            pcall(function()
+                if lbl.Parent then lbl.Text = tostring(currentAmount) end
+            end)
         end
     end
 end)
@@ -838,7 +828,16 @@ end)
 local unitRescan = button(setPage, "Re-discover Units+Crates", UDim2.new(0, 200, 0, 32))
 unitRescan.Position = UDim2.new(0, 0, 0, 82); unitRescan.BackgroundColor3 = CONFIG.panel2
 unitRescan.MouseButton1Click:Connect(function()
-    rebuild_pools()
+    UNIT_POOL, CRATE_POOL = {}, {}
+    SEEN_U, SEEN_C = {}, {}
+    for _, n in ipairs(WHITELIST) do
+        if is_crate_name(n) then add_crate(n, "CRATE", "")
+        else add_unit(n, rarity_of(n), "") end
+    end
+    scan_tree(RS, 0); if workspace then scan_tree(workspace, 0) end
+    table.sort(UNIT_POOL, function(a, b)
+        return (order[a.rarity] or 8) < (order[b.rarity] or 8)
+    end)
     UNITS_UI.refresh()
     CRATES_UI.refresh()
     print("[Aryze] re-discovered: units="..#UNIT_POOL.." crates="..#CRATE_POOL)
@@ -846,7 +845,36 @@ unitRescan.MouseButton1Click:Connect(function()
     task.wait(1.5); unitRescan.Text = "Re-discover Units+Crates"
 end)
 
+local curRescan = button(setPage, "Re-find Currency", UDim2.new(0, 200, 0, 32))
+curRescan.Position = UDim2.new(0, 0, 0, 122); curRescan.BackgroundColor3 = CONFIG.panel2
+curRescan.MouseButton1Click:Connect(function()
+    CUR_OBJS = { labels = {}, values = {} }
+    local keywords = { "gem", "coin", "ticket", "cash", "currency", "money", "credit", "crystal" }
+    local function match(n)
+        n = (n or ""):lower()
+        for _, kw in ipairs(keywords) do if n:find(kw, 1, true) then return true end end
+        return false
+    end
+    local function scan_cur(inst, depth)
+        if depth > 6 or not inst then return end
+        local ok, cls = pcall(function() return inst.ClassName end)
+        if not ok then return end
+        if cls == "TextLabel" and match(inst.Name) then
+            table.insert(CUR_OBJS.labels, inst)
+        elseif (cls == "IntValue" or cls == "NumberValue") and match(inst.Name) then
+            table.insert(CUR_OBJS.values, inst)
+        end
+        for _, c in ipairs(inst:GetChildren()) do scan_cur(c, depth + 1) end
+    end
+    scan_cur(RS, 0); if workspace then scan_cur(workspace, 0) end
+    pcall(function() scan_cur(LocalPlayer, 0) end)
+    pcall(function() scan_cur(LocalPlayer:WaitForChild("PlayerGui", 2), 0) end)
+    print(("[Aryze] currency objects: labels=%d values=%d"):format(#CUR_OBJS.labels, #CUR_OBJS.values))
+    curRescan.Text = ("labels %d · values %d"):format(#CUR_OBJS.labels, #CUR_OBJS.values)
+    task.wait(1.5); curRescan.Text = "Re-find Currency"
+end)
+
 -- =========================================================
 -- LOADED
 -- =========================================================
-print("[Aryze] v5 loaded. drag header · resize corner · × closes permanently. safe_mode="..tostring(CONFIG.safe_mode))
+print("[Aryze] v7 loaded. touch-drag top strip · – shrink · × close. safe_mode="..tostring(CONFIG.safe_mode))
